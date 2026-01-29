@@ -1,0 +1,166 @@
+#include "http/http_parser.h"
+#include "http/http_response.h"
+#include "router/Router.h"
+
+#include "handlers.h"
+
+#include <arpa/inet.h>
+#include <netinet/in.h>
+#include <sys/socket.h>
+#include <unistd.h>
+
+#include <cerrno>
+#include <cstring>
+#include <iostream>
+#include <string>
+
+static int createListenSocket(int port) {
+  int fd = ::socket(AF_INET, SOCK_STREAM, 0);
+  if (fd < 0) { perror("socket"); return -1; }
+
+  int on = 1;
+  if (::setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &on, sizeof(on)) < 0) {
+    perror("setsockopt"); ::close(fd); return -1;
+  }
+
+  sockaddr_in addr{};
+  addr.sin_family = AF_INET;
+  addr.sin_addr.s_addr = htonl(INADDR_ANY);
+  addr.sin_port = htons(static_cast<uint16_t>(port));
+
+  if (::bind(fd, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) < 0) {
+    perror("bind"); ::close(fd); return -1;
+  }
+  if (::listen(fd, 128) < 0) {
+    perror("listen"); ::close(fd); return -1;
+  }
+  return fd;
+}
+
+static void setText(http::HttpResponse* resp, int code, const std::string& msg, const std::string& body) {
+  resp->setStatusCode(static_cast<http::HttpResponse::HttpStatusCode>(code));
+  resp->setStatusMessage(msg);
+  resp->addHeader("Content-Type", "text/plain; charset=utf-8");
+  resp->setBody(body);
+}
+
+static int parseContentLengthFromHeader(const std::string& headerText) {
+  size_t start = 0;
+  while (start < headerText.size()) {
+    size_t end = headerText.find("\r\n", start);
+    if (end == std::string::npos) break;
+
+    std::string line = headerText.substr(start, end - start);
+    start = end + 2;
+
+    const std::string key = "Content-Length:";
+    if (line.rfind(key, 0) == 0) {
+      std::string v = line.substr(key.size());
+      while (!v.empty() && (v.front() == ' ' || v.front() == '\t')) v.erase(v.begin());
+      if (v.empty()) return 0;
+      try { return std::stoi(v); } catch (...) { return -1; }
+    }
+  }
+  return 0;
+}
+
+static bool recvHttpMessage(int fd, std::string* outRaw) {
+  if (!outRaw) return false;
+  outRaw->clear();
+
+  const std::string sep = "\r\n\r\n";
+  bool headerReady = false;
+  size_t headerEndPos = std::string::npos;
+  int contentLen = 0;
+
+  char buf[4096];
+
+  while (true) {
+    ssize_t n = ::recv(fd, buf, sizeof(buf), 0);
+    if (n == 0) return false;
+    if (n < 0) {
+      if (errno == EINTR) continue;
+      perror("recv");
+      return false;
+    }
+
+    outRaw->append(buf, buf + n);
+
+    if (!headerReady) {
+      headerEndPos = outRaw->find(sep);
+      if (headerEndPos != std::string::npos) {
+        headerReady = true;
+        std::string headerText = outRaw->substr(0, headerEndPos + sep.size());
+        contentLen = parseContentLengthFromHeader(headerText);
+        if (contentLen < 0) return false;
+      }
+    }
+
+    if (headerReady && contentLen == 0) return true;
+
+    if (headerReady && contentLen > 0) {
+      size_t bodyStart = headerEndPos + sep.size();
+      size_t haveBody = outRaw->size() - bodyStart;
+      if (haveBody >= static_cast<size_t>(contentLen)) return true;
+    }
+  }
+}
+
+int main(int argc, char* argv[]) {
+  int port = 8080;
+  if (argc >= 2) port = std::atoi(argv[1]);
+
+  // 业务数据（内存版）
+  UserStore store;
+  http::session::SessionManager sessions;
+
+  // Router
+  http::router::Router router;
+  router.get("/", std::make_shared<RootHandler>());
+  router.get("/health", std::make_shared<HealthHandler>());
+  router.get("/hello", std::make_shared<HelloHandler>());
+  router.post("/echo", std::make_shared<EchoHandler>());
+  router.post("/echo_json", std::make_shared<EchoJsonHandler>());
+
+  // 登录注册接口（内存版）
+  router.post("/register", std::make_shared<RegisterHandler>(&store));
+  router.post("/login", std::make_shared<LoginHandler>(&store, &sessions));
+  router.get("/me", std::make_shared<MeHandler>(&sessions));
+  router.post("/logout", std::make_shared<LogoutHandler>(&sessions));
+
+  int listenFd = createListenSocket(port);
+  if (listenFd < 0) return 1;
+
+  std::cout << "[OK] Listening on port " << port << "\n";
+
+  while (true) {
+    sockaddr_in client{};
+    socklen_t len = sizeof(client);
+    int connFd = ::accept(listenFd, reinterpret_cast<sockaddr*>(&client), &len);
+    if (connFd < 0) { perror("accept"); continue; }
+
+    std::string raw;
+    bool got = recvHttpMessage(connFd, &raw);
+
+    http::HttpResponse resp;
+    if (!got) {
+      setText(&resp, 400, "Bad Request", "bad request (recv failed)\n");
+    } else {
+      http::HttpRequest req;
+      bool ok = http::parseHttpRequest(raw, &req);
+      if (!ok) {
+        setText(&resp, 400, "Bad Request", "bad request (parse failed)\n");
+      } else {
+        bool found = router.route(req, &resp);
+        if (!found) setText(&resp, 404, "Not Found", "404 not found\n");
+      }
+    }
+
+    std::string out = resp.toString();
+    ::send(connFd, out.data(), out.size(), 0);
+    ::close(connFd);
+  }
+
+  ::close(listenFd);
+  return 0;
+}

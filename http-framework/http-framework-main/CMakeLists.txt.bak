@@ -1,0 +1,17 @@
+cmake_minimum_required(VERSION 3.16)
+project(HTTPFramework LANGUAGES CXX)
+
+set(CMAKE_CXX_STANDARD 17)
+set(CMAKE_CXX_STANDARD_REQUIRED ON)
+
+add_library(httpfw
+  src/http/HttpResponse.cpp
+)
+
+target_include_directories(httpfw PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
+
+add_executable(hello_server examples/hello_server.cpp)
+target_link_libraries(hello_server PRIVATE httpfw)
+
+add_executable(simple_http_server examples/simple_http_server.cpp)
+target_link_libraries(simple_http_server PRIVATE httpfw)
